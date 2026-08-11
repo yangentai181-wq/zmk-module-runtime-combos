@@ -3,17 +3,40 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <cormoran/combos/custom.pb.h>
+#include <zmk/combos/runtime_combos.h>
+
+#ifndef RUNTIME_COMBO_RPC_HOST_TEST
 #include <pb_decode.h>
 #include <pb_encode.h>
-#include <cormoran/combos/custom.pb.h>
-#include <zmk/studio/custom.h>
-#include <zmk/combos/runtime_combos.h>
-#include <zmk/behavior.h>
-
 #include <zephyr/logging/log.h>
-#include <string.h>
-LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
+#include <zmk/studio/custom.h>
 
+LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
+#else
+#define LOG_DBG(...)
+#define LOG_WRN(...)
+#endif
+
+static int handle_set_combo(const cormoran_combos_SetComboRequest *req,
+                            cormoran_combos_Response *resp);
+static int handle_delete_combo(const cormoran_combos_DeleteComboRequest *req,
+                               cormoran_combos_Response *resp);
+static int handle_get_all_combos(const cormoran_combos_GetAllCombosRequest *req,
+                                 cormoran_combos_Response *resp);
+
+static void set_error_response(cormoran_combos_Response *resp, const char *message) {
+    cormoran_combos_ErrorResponse err = cormoran_combos_ErrorResponse_init_zero;
+    snprintf(err.message, sizeof(err.message), "%s", message);
+    resp->which_response_type = cormoran_combos_Response_error_tag;
+    resp->response_type.error = err;
+}
+
+#ifndef RUNTIME_COMBO_RPC_HOST_TEST
 static struct zmk_rpc_custom_subsystem_meta combos_meta = {
 	ZMK_RPC_CUSTOM_SUBSYSTEM_UI_URLS("http://localhost:5173"),
 	.security = ZMK_STUDIO_RPC_HANDLER_SECURED,
@@ -21,13 +44,6 @@ static struct zmk_rpc_custom_subsystem_meta combos_meta = {
 
 ZMK_RPC_CUSTOM_SUBSYSTEM(cormoran_combos, &combos_meta, combos_rpc_handle_request);
 ZMK_RPC_CUSTOM_SUBSYSTEM_RESPONSE_BUFFER(cormoran_combos, cormoran_combos_Response);
-
-static int handle_set_combo(const cormoran_combos_SetComboRequest *req,
-			    cormoran_combos_Response *resp);
-static int handle_delete_combo(const cormoran_combos_DeleteComboRequest *req,
-			       cormoran_combos_Response *resp);
-static int handle_get_all_combos(const cormoran_combos_GetAllCombosRequest *req,
-				 cormoran_combos_Response *resp);
 
 static bool combos_rpc_handle_request(const zmk_custom_CallRequest *raw_request,
 				      pb_callback_t *encode_response) {
@@ -40,10 +56,7 @@ static bool combos_rpc_handle_request(const zmk_custom_CallRequest *raw_request,
 		pb_istream_from_buffer(raw_request->payload.bytes, raw_request->payload.size);
 	if (!pb_decode(&req_stream, cormoran_combos_Request_fields, &req)) {
 		LOG_WRN("Failed to decode combos request: %s", PB_GET_ERROR(&req_stream));
-		cormoran_combos_ErrorResponse err = cormoran_combos_ErrorResponse_init_zero;
-		snprintf(err.message, sizeof(err.message), "Failed to decode request");
-		resp->which_response_type = cormoran_combos_Response_error_tag;
-		resp->response_type.error = err;
+		set_error_response(resp, "Failed to decode request");
 		return true;
 	}
 
@@ -64,24 +77,25 @@ static bool combos_rpc_handle_request(const zmk_custom_CallRequest *raw_request,
 	}
 
 	if (rc != 0) {
-		cormoran_combos_ErrorResponse err = cormoran_combos_ErrorResponse_init_zero;
-		snprintf(err.message, sizeof(err.message), "Failed to process request");
-		resp->which_response_type = cormoran_combos_Response_error_tag;
-		resp->response_type.error = err;
+		set_error_response(resp, "Failed to process request");
 	}
 	return true;
 }
+#endif
 
 static int handle_set_combo(const cormoran_combos_SetComboRequest *req,
 			    cormoran_combos_Response *resp) {
 	const cormoran_combos_ComboConfig *cfg = &req->combo;
+	if (!req->has_combo) {
+		return -EINVAL;
+	}
 	LOG_DBG("Set combo: id=%d keys=%d timeout=%d", cfg->combo_id, cfg->key_positions_count,
 		cfg->timeout_ms);
 
 	struct runtime_combo_config combo = {
 		.combo_id = cfg->combo_id,
 		.key_count = cfg->key_positions_count,
-		.timeout_ms = cfg->timeout_ms > 0 ? cfg->timeout_ms : 50,
+		.timeout_ms = cfg->timeout_ms,
 		.behavior_local_id = cfg->has_binding ? cfg->binding.behavior_id : 0,
 		.param1 = cfg->has_binding ? cfg->binding.param1 : 0,
 		.param2 = cfg->has_binding ? cfg->binding.param2 : 0,
@@ -122,7 +136,7 @@ static int handle_get_all_combos(const cormoran_combos_GetAllCombosRequest *req,
 
 	struct runtime_combo_config all[CONFIG_ZMK_RUNTIME_COMBOS_MAX_COUNT];
 	uint8_t count;
-	int rc = zmk_runtime_combos_get_all(all, CONFIG_ZMK_RUNTIME_COMBOS_MAX_COUNT, &count);
+	int rc = zmk_runtime_combos_snapshot(all, CONFIG_ZMK_RUNTIME_COMBOS_MAX_COUNT, &count);
 	if (rc != 0) {
 		return rc;
 	}
@@ -150,3 +164,31 @@ static int handle_get_all_combos(const cormoran_combos_GetAllCombosRequest *req,
 	resp->response_type.get_all_combos = result;
 	return 0;
 }
+
+#ifdef RUNTIME_COMBO_RPC_HOST_TEST
+int zmk_runtime_combo_rpc_test_dispatch(uint8_t kind, const void *request,
+                                        cormoran_combos_Response *response) {
+    int rc;
+    if (request == NULL || response == NULL) {
+        return -EINVAL;
+    }
+    switch (kind) {
+    case 1:
+        rc = handle_set_combo(request, response);
+        break;
+    case 2:
+        rc = handle_delete_combo(request, response);
+        break;
+    case 3:
+        rc = handle_get_all_combos(request, response);
+        break;
+    default:
+        rc = -ENOTSUP;
+        break;
+    }
+    if (rc != 0) {
+        set_error_response(response, "Failed to process request");
+    }
+    return rc;
+}
+#endif
