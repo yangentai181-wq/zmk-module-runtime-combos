@@ -12,4 +12,22 @@ config ZMK_RUNTIME_COMBOS_STUDIO_RPC
     default y
     depends on ZMK_STUDIO
 
+config ZMK_RUNTIME_COMBO_MONITOR
+    bool "Enable runtime combo Raw HID live monitor"
+    default y
+    depends on RAW_HID
+    help
+      Send authoritative runtime combo lifecycle and status reports over the
+      existing Raw HID transport. Reports are sent by a dedicated low-priority
+      thread and are not enabled without Raw HID.
+
+if ZMK_RUNTIME_COMBO_MONITOR
+
+config ZMK_RUNTIME_COMBO_MONITOR_STACK_SIZE
+    int "Runtime combo monitor sender stack size"
+    default 2048
+    range 1024 4096
+
+endif
+
 endif

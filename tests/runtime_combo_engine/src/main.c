@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,6 +31,13 @@ struct invocation {
     int64_t timestamp;
 };
 
+struct observed_lifecycle {
+    struct runtime_combo_config combo;
+    uint8_t phase;
+    int32_t error;
+    bool release_failure;
+};
+
 static struct runtime_combo_config configs[4];
 static uint8_t config_count;
 static uint8_t current_layer;
@@ -38,6 +46,9 @@ static uint8_t invocation_count;
 static struct runtime_combo_position_event replayed[8];
 static uint8_t replayed_count;
 static int64_t scheduled_at;
+static int invoke_result;
+static struct observed_lifecycle observed[8];
+static uint8_t observed_count;
 
 static int fake_snapshot(struct runtime_combo_config *out, uint8_t max_count,
                          uint8_t *actual_count) {
@@ -55,7 +66,17 @@ static int fake_invoke(const struct runtime_combo_config *combo, bool pressed, i
         .pressed = pressed,
         .timestamp = timestamp,
     };
-    return 0;
+    return invoke_result;
+}
+
+static void fake_notify(const struct runtime_combo_config *combo, uint8_t phase, int32_t error,
+                        bool release_failure) {
+    observed[observed_count++] = (struct observed_lifecycle){
+        .combo = *combo,
+        .phase = phase,
+        .error = error,
+        .release_failure = release_failure,
+    };
 }
 
 static int fake_replay(const struct runtime_combo_position_event *event) {
@@ -90,6 +111,7 @@ static void reset(void) {
         .replay = fake_replay,
         .schedule_at = fake_schedule,
         .cancel_schedule = fake_cancel,
+        .notify = fake_notify,
     };
     memset(configs, 0, sizeof(configs));
     config_count = 0;
@@ -99,6 +121,9 @@ static void reset(void) {
     memset(replayed, 0, sizeof(replayed));
     replayed_count = 0;
     scheduled_at = 0;
+    invoke_result = 0;
+    memset(observed, 0, sizeof(observed));
+    observed_count = 0;
     zmk_runtime_combo_engine_test_reset(&adapter);
 }
 
@@ -200,7 +225,69 @@ static int test_shared_prefix_waits_for_longer_combo(void) {
     return 0;
 }
 
+static int test_authoritative_lifecycle_observes_invoke_and_release(void) {
+    reset();
+    configs[0] = combo(0x12345678, 13, 18, 0, 2, 50, false, 0);
+    config_count = 1;
+
+    CHECK_EQ(RUNTIME_COMBO_EVENT_CAPTURED, send(13, true, 100));
+    CHECK_EQ(RUNTIME_COMBO_EVENT_CAPTURED, send(18, true, 120));
+    CHECK_EQ(1, observed_count);
+    CHECK_EQ(1, observed[0].phase);
+    CHECK_EQ(0, observed[0].error);
+    CHECK_EQ(0x12345678, observed[0].combo.combo_id);
+    CHECK(!observed[0].release_failure, "activation must not be marked as a release failure");
+    CHECK_EQ(0, scheduled_at);
+
+    CHECK_EQ(RUNTIME_COMBO_EVENT_HANDLED, send(13, false, 130));
+    CHECK_EQ(2, observed_count);
+    CHECK_EQ(2, observed[1].phase);
+    CHECK_EQ(0, observed[1].error);
+    CHECK(!observed[1].release_failure, "successful release must not be marked as a failure");
+    return 0;
+}
+
+static int test_failed_invoke_observes_failure_and_replays_captured_keys(void) {
+    reset();
+    configs[0] = combo(1, 13, 18, 0, 2, 50, false, 0);
+    config_count = 1;
+    invoke_result = -EIO;
+
+    CHECK_EQ(RUNTIME_COMBO_EVENT_CAPTURED, send(13, true, 100));
+    CHECK_EQ(RUNTIME_COMBO_EVENT_CAPTURED, send(18, true, 120));
+    CHECK_EQ(1, observed_count);
+    CHECK_EQ(3, observed[0].phase);
+    CHECK_EQ(-EIO, observed[0].error);
+    CHECK(!observed[0].release_failure, "failed press must not be a release failure");
+    CHECK_EQ(2, replayed_count);
+    CHECK_EQ(13, replayed[0].position);
+    CHECK_EQ(18, replayed[1].position);
+    CHECK_EQ(0, scheduled_at);
+    return 0;
+}
+
+static int test_failed_release_observes_distinguishable_failure(void) {
+    reset();
+    configs[0] = combo(1, 13, 18, 0, 2, 50, false, 0);
+    config_count = 1;
+
+    CHECK_EQ(RUNTIME_COMBO_EVENT_CAPTURED, send(13, true, 100));
+    CHECK_EQ(RUNTIME_COMBO_EVENT_CAPTURED, send(18, true, 120));
+    invoke_result = -EIO;
+    CHECK_EQ(RUNTIME_COMBO_EVENT_HANDLED, send(13, false, 130));
+    CHECK_EQ(2, observed_count);
+    CHECK_EQ(3, observed[1].phase);
+    CHECK_EQ(-EIO, observed[1].error);
+    CHECK(observed[1].release_failure, "failed release must be distinguishable from failed invoke");
+    CHECK_EQ(RUNTIME_COMBO_EVENT_HANDLED, send(18, false, 140));
+    CHECK_EQ(2, observed_count);
+    return 0;
+}
+
 int main(void) {
     return test_f_j_and_reverse_order() || test_timeout_replays_normal_key() ||
-           test_layer_and_slow_release() || test_shared_prefix_waits_for_longer_combo();
+           test_layer_and_slow_release() || test_shared_prefix_waits_for_longer_combo() ||
+           test_authoritative_lifecycle_observes_invoke_and_release() ||
+           test_failed_invoke_observes_failure_and_replays_captured_keys() ||
+           test_failed_release_observes_distinguishable_failure();
 }

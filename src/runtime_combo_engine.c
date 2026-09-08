@@ -19,6 +19,10 @@
 #include <zmk/keymap.h>
 #include <zmk/virtual_key_position.h>
 
+#if IS_ENABLED(CONFIG_ZMK_RUNTIME_COMBO_MONITOR)
+#include <zmk/combos/runtime_combo_monitor.h>
+#endif
+
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #else
 #define LOG_ERR(...)
@@ -102,6 +106,13 @@ static void replay_captured(void) {
     }
 }
 
+static void notify_lifecycle(const struct runtime_combo_config *combo, uint8_t phase, int32_t error,
+                             bool release_failure) {
+    if (engine_adapter != NULL && engine_adapter->notify != NULL) {
+        engine_adapter->notify(combo, phase, error, release_failure);
+    }
+}
+
 static uint8_t recount_candidates(void) {
     uint8_t count = 0;
     for (uint8_t i = 0; i < state.candidate_count; i++) {
@@ -155,12 +166,14 @@ static int activate_combo(int candidate_index) {
     memcpy(captured, state.captured, captured_count * sizeof(captured[0]));
     if (engine_adapter == NULL || engine_adapter->invoke == NULL) {
         replay_captured();
+        notify_lifecycle(&combo, RUNTIME_COMBO_LIFECYCLE_FAILED, -ENOSYS, false);
         return -ENOSYS;
     }
     rc = engine_adapter->invoke(&combo, true, state.first_timestamp);
     if (rc != 0) {
         LOG_ERR("Failed to press runtime combo behavior: %d", rc);
         replay_captured();
+        notify_lifecycle(&combo, RUNTIME_COMBO_LIFECYCLE_FAILED, rc, false);
         return rc;
     }
 
@@ -172,6 +185,7 @@ static int activate_combo(int candidate_index) {
     for (uint8_t i = 0; i < combo.key_count; i++) {
         state.active_positions[i] = true;
     }
+    notify_lifecycle(&state.active_combo, RUNTIME_COMBO_LIFECYCLE_ACTIVATED, 0, false);
     return 0;
 }
 
@@ -275,6 +289,10 @@ static int handle_press(const struct runtime_combo_position_event *event) {
 }
 
 static int handle_active_release(const struct runtime_combo_position_event *event) {
+    struct runtime_combo_config notified_combo;
+    uint8_t lifecycle_phase = 0;
+    int32_t lifecycle_error = 0;
+    bool release_failure = false;
     int found = -1;
     for (uint8_t i = 0; i < state.active_combo.key_count; i++) {
         if (state.active_combo.key_positions[i] == event->position) {
@@ -291,7 +309,14 @@ static int handle_active_release(const struct runtime_combo_position_event *even
     }
     if (state.behavior_pressed &&
         (!state.active_combo.slow_release || state.active_position_count == 0)) {
-        int rc = engine_adapter->invoke(&state.active_combo, false, event->timestamp);
+        int rc = engine_adapter == NULL || engine_adapter->invoke == NULL
+                     ? -ENOSYS
+                     : engine_adapter->invoke(&state.active_combo, false, event->timestamp);
+        notified_combo = state.active_combo;
+        lifecycle_phase = rc == 0 ? RUNTIME_COMBO_LIFECYCLE_RELEASED
+                                  : RUNTIME_COMBO_LIFECYCLE_FAILED;
+        lifecycle_error = rc;
+        release_failure = rc != 0;
         if (rc != 0) {
             LOG_ERR("Failed to release runtime combo behavior: %d", rc);
         }
@@ -300,6 +325,9 @@ static int handle_active_release(const struct runtime_combo_position_event *even
     if (state.active_position_count == 0) {
         state.active = false;
         memset(&state.active_combo, 0, sizeof(state.active_combo));
+    }
+    if (lifecycle_phase != 0) {
+        notify_lifecycle(&notified_combo, lifecycle_phase, lifecycle_error, release_failure);
     }
     return RUNTIME_COMBO_EVENT_HANDLED;
 }
@@ -402,6 +430,13 @@ static void production_schedule(int64_t timestamp) {
 
 static void production_cancel(void) { k_work_cancel_delayable(&engine_timeout_work); }
 
+#if IS_ENABLED(CONFIG_ZMK_RUNTIME_COMBO_MONITOR)
+static void production_notify(const struct runtime_combo_config *combo, uint8_t phase, int32_t error,
+                              bool release_failure) {
+    zmk_runtime_combo_monitor_enqueue(combo, phase, error, release_failure);
+}
+#endif
+
 static const struct runtime_combo_engine_adapter production_adapter = {
     .snapshot = production_snapshot,
     .highest_layer = production_highest_layer,
@@ -409,6 +444,9 @@ static const struct runtime_combo_engine_adapter production_adapter = {
     .replay = production_replay,
     .schedule_at = production_schedule,
     .cancel_schedule = production_cancel,
+#if IS_ENABLED(CONFIG_ZMK_RUNTIME_COMBO_MONITOR)
+    .notify = production_notify,
+#endif
 };
 
 static void runtime_combo_timeout_handler(struct k_work *work) { process_timeout(k_uptime_get()); }
@@ -435,6 +473,9 @@ static int runtime_combo_engine_init(void) {
     state.pending_exact = -1;
     engine_adapter = &production_adapter;
     k_work_init_delayable(&engine_timeout_work, runtime_combo_timeout_handler);
+#if IS_ENABLED(CONFIG_ZMK_RUNTIME_COMBO_MONITOR)
+    zmk_runtime_combo_monitor_set_engine_initialized();
+#endif
     return 0;
 }
 

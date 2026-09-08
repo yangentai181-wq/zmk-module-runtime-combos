@@ -6,6 +6,10 @@ if(CONFIG_ZMK_RUNTIME_COMBOS)
         src/runtime_combo_engine.c
     )
 
+    if(CONFIG_ZMK_RUNTIME_COMBO_MONITOR)
+        target_sources(app PRIVATE src/runtime_combo_monitor.c)
+    endif()
+
     if(CONFIG_ZMK_RUNTIME_COMBOS_STUDIO_RPC)
         file(GLOB_RECURSE C_FILES ${CMAKE_CURRENT_SOURCE_DIR}/src/studio/*.c)
         target_sources(app PRIVATE ${C_FILES})
